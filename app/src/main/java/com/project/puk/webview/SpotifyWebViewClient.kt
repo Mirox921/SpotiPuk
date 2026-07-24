@@ -385,12 +385,46 @@ class SpotifyWebViewClient(
         """
 
         private const val PLAYBACK_CONTROLS = """
+            window.isSpotifyActiveColor = function(el){
+                if(!el || !window.getComputedStyle) return false;
+                var node = el.querySelector('svg,path') || el;
+                var color = (getComputedStyle(node).color || getComputedStyle(el).color || '').toLowerCase();
+                var m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+                if(!m) return false;
+                var r=parseInt(m[1],10), g=parseInt(m[2],10), b=parseInt(m[3],10);
+                return (g > 130 && r < 120 && b < 130) || (r > 180 && g > 70 && g < 170 && b < 60);
+            };
+            window.isShuffleActive = function(sb){
+                if(!sb) return false;
+                var ac=sb.getAttribute('aria-checked');
+                if(ac==='true') return true;
+                if(ac==='false') return false;
+                var lbl=(sb.getAttribute('aria-label')||'').toLowerCase();
+                if(/отключ|disable|desactiv|désactiv/.test(lbl)) return true;
+                if(/включ|enable|activ/.test(lbl)) return window.isSpotifyActiveColor(sb);
+                if(window.isSpotifyActiveColor(sb)) return true;
+                return false;
+            };
+            window.isShuffleSmart = function(sb){
+                if(!sb) return false;
+                var lbl=(sb.getAttribute('aria-label')||'').toLowerCase();
+                return /умн|smart/.test(lbl) && /отключ|disable|desactiv|désactiv/.test(lbl);
+            };
+            window.updateShuffleVisual = function(sh, sb, optimisticActive){
+                if(!sh) return;
+                var active = (typeof optimisticActive === 'boolean') ? optimisticActive : window.isShuffleActive(sb);
+                var smart = active && window.isShuffleSmart(sb);
+                sh.classList.toggle('spl-active',active===true);
+                sh.classList.toggle('spl-smart',smart===true);
+                sh.setAttribute('aria-label', smart ? 'Smart Shuffle' : 'Shuffle');
+            };
             window.findShuffleBtn = function(){
                 return document.querySelector('aside[data-testid="now-playing-bar"] button[data-testid=control-button-shuffle]')
                     || document.querySelector('button[data-testid=control-button-shuffle]')
-                    || document.querySelector('button[aria-label*="Shuffle" i]:not(#spotipukPlayerControls *)')
-                    || document.querySelector('button[aria-label*="Перемешать" i]:not(#spotipukPlayerControls *)')
-                    || document.querySelector('button[aria-label*="Aleatorio" i]:not(#spotipukPlayerControls *), button[aria-label*="Aléatoire" i]:not(#spotipukPlayerControls *)');
+                    || document.querySelector('button[aria-label*="перемеш" i]:not(#spotipukPlayerControls *)')
+                    || document.querySelector('button[aria-label*="случайный порядок" i]:not(#spotipukPlayerControls *)')
+                    || document.querySelector('button[aria-label*="shuffle" i]:not(#spotipukPlayerControls *), button[aria-label*="random order" i]:not(#spotipukPlayerControls *)')
+                    || document.querySelector('button[aria-label*="orden aleatorio" i]:not(#spotipukPlayerControls *), button[aria-label*="ordre aléatoire" i]:not(#spotipukPlayerControls *)');
             };
             window.findRepeatBtn = function(){
                 return document.querySelector('aside[data-testid="now-playing-bar"] button[data-testid=control-button-repeat]')
@@ -485,29 +519,82 @@ class SpotifyWebViewClient(
                     rb.click();
                 }
             };
+            window.findLikedBtn = function(){
+                return document.querySelector('div[data-testid=now-playing-widget]>div:last-child>button')
+                    || document.querySelector('button[aria-label*="любим" i]:not(#spotipukPlayerControls *)')
+                    || document.querySelector('button[aria-label*="liked" i]:not(#spotipukPlayerControls *)')
+                    || document.querySelector('button[aria-label*="library" i]:not(#spotipukPlayerControls *)');
+            };
+            window.isLikedButtonActive = function(fb){
+                if(!fb) return !!isfav;
+                var ac=fb.getAttribute('aria-checked');
+                if(ac==='true') return true;
+                if(ac==='false') return false;
+                var lbl=(fb.getAttribute('aria-label')||'').toLowerCase();
+                if(/удал|remove|delete|убрать/.test(lbl)) return true;
+                if(/добав|add|save|сохран/.test(lbl)) return false;
+                return window.isSpotifyActiveColor(fb);
+            };
+            window.setLikedVisual = function(active){
+                isfav=active===true;
+                var lk=document.getElementById('spl-liked');
+                if(lk) lk.classList.toggle('spl-active',isfav);
+                updMedia();
+            };
+            window.getCurrentTrackId = function(){
+                var a=document.querySelector('a[data-testid=context-item-link][href*="/track/"]') || document.querySelector('a[href*="/track/"]');
+                var href=a&&(a.href||a.getAttribute('href'))||'';
+                var m=href.match(/\/track\/([A-Za-z0-9]+)/);
+                if(m&&m[1]) return m[1];
+                return window.lastPlayedTrack || null;
+            };
             window.actAddToFav = function() {
-                var fb = document.querySelector('div[data-testid=now-playing-widget]>div:last-child>button');
-                if(fb) {
-                    if(fb.getAttribute('aria-checked')==='false') {
-                        fb.click();
-                        isfav=true;
-                        updMedia();
-                    } else {
-                        AndBridge.wakeUp();
-                        fb.click();
-                        var rfint = setInterval(function(){
-                            var fr = document.querySelector('#context-menu button[role=menuitemcheckbox][aria-checked=true]');
-                            if(fr) {
-                                clearInterval(rfint);
-                                fr.click();
-                                setTimeout(function(){
-                                    var sb = document.querySelector('#context-menu button[type=submit]');
-                                    if(sb) { sb.click(); isfav=false; updMedia(); }
-                                    AndBridge.wakeOff();
-                                },500);
-                            }
-                        },1000);
-                    }
+                if(window.favBusy) return;
+                var fb = findLikedBtn();
+                var curr = window.isLikedButtonActive(fb);
+                var next = !curr;
+                var trackId = window.getCurrentTrackId();
+                window.favBusy = true;
+                window.setLikedVisual(next);
+
+                function finish(){
+                    window.favBusy=false;
+                    setTimeout(function(){
+                        var real=findLikedBtn();
+                        if(real) window.setLikedVisual(window.isLikedButtonActive(real));
+                    },350);
+                }
+                function fallbackDom(){
+                    if(!fb){ finish(); return; }
+                    simulateFullClick(fb);
+                    if(next){ setTimeout(finish,500); return; }
+                    var tries=0;
+                    var rfint=setInterval(function(){
+                        tries++;
+                        var fr = document.querySelector('#context-menu button[role=menuitemcheckbox][aria-checked=true]');
+                        if(fr) {
+                            clearInterval(rfint);
+                            simulateFullClick(fr);
+                            setTimeout(function(){
+                                var submit = document.querySelector('#context-menu button[type=submit]');
+                                if(submit) simulateFullClick(submit);
+                                finish();
+                            },120);
+                        } else if(tries>25) {
+                            clearInterval(rfint);
+                            finish();
+                        }
+                    },100);
+                }
+                if(trackId && window.spotAuthToken && window.oriFetch){
+                    window.oriFetch('https://api.spotify.com/v1/me/tracks?ids='+encodeURIComponent(trackId),{
+                        method: next ? 'PUT' : 'DELETE',
+                        headers:{'Authorization':window.spotAuthToken,'Content-Type':'application/json'}
+                    }).then(function(resp){
+                        if(resp && resp.ok) finish(); else fallbackDom();
+                    }).catch(function(){ fallbackDom(); });
+                } else {
+                    fallbackDom();
                 }
             };
             window.actSeek = function(pos) {
@@ -582,7 +669,7 @@ class SpotifyWebViewClient(
                             setTimeout(function(){ if(window.autoPlayMode!=='disabled' && window.playing) actPlayPause(true); },10000);
                         }
                     }
-                },5000);
+                },1500);
             };
             firstFuck();
         """
@@ -713,11 +800,14 @@ class SpotifyWebViewClient(
                     }
                     var ub=document.querySelector('button[data-testid=user-widget-link]:not(.fuckd)');
                     if(ub){ub.classList.add('fuckd');ub.addEventListener('click',function(){closeNowPlay();});}
-                },5000);
+                },2000);
             };
             var st=document.createElement('style');
             st.textContent='html,body{scroll-behavior:smooth!important;-webkit-overflow-scrolling:touch!important}body{min-width:100%!important;min-height:100%!important} .os-scrollbar{--os-size:6px!important} .contentSpacing{padding:0} div[data-testid=root]{--panel-gap:0!important} #main-view+div,#main-view+div>div{overflow:hidden!important;width:auto} #main-view+div>div>div>div:nth-child(2)>div{width:100vw!important} div[data-encore-id=banner],#global-nav-bar>div:first-of-type,#global-nav-bar a[href="/download"],button[data-testid=fullscreen-mode-button],button[data-testid=friend-activity-button],div.main-view-container__mh-footer-container,li:has(>a[href*="spotify.com/premium"]),li:has(>a[href*="support.spotify.com"]),li:has(>a[href*="spotify.com/download"]){display:none!important} aside[data-testid="now-playing-bar"]{opacity:0!important;pointer-events:none!important;position:fixed!important;left:-9999px!important;height:0!important;overflow:hidden!important} #spotipukPlayerControls{position:fixed;bottom:12px;left:12px;right:12px;z-index:9999;display:flex;flex-direction:column;padding:12px 14px 14px;background:rgba(24,24,24,.92);backdrop-filter:blur(28px);-webkit-backdrop-filter:blur(28px);border:1px solid rgba(255,255,255,.06);border-radius:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#fff;box-shadow:0 8px 32px rgba(0,0,0,.6)} #spotipukPlayerControls .spl-top{display:flex;align-items:center;gap:10px;margin-bottom:8px} #spotipukPlayerControls .spl-cover{flex-shrink:0} #spotipukPlayerControls .spl-cover img{width:48px;height:48px;border-radius:10px;object-fit:cover;background:#282828} #spotipukPlayerControls .spl-info{flex:1;min-width:0;overflow:hidden} #spotipukPlayerControls .spl-track{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3;transition:color .15s;cursor:pointer} #spotipukPlayerControls .spl-track:hover{color:#ff6a00} #spotipukPlayerControls .spl-artist{font-size:12px;color:rgba(255,255,255,.55);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3;transition:color .15s;cursor:pointer} #spotipukPlayerControls .spl-artist:hover{color:#ff6a00} #spotipukPlayerControls .spl-row2{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px} #spotipukPlayerControls .spl-actions-left{display:flex;align-items:center;gap:2px} #spotipukPlayerControls .spl-liked-btn{color:rgba(255,255,255,.7)!important;position:relative} #spotipukPlayerControls .spl-liked-btn.spl-active{color:#ff6a00!important} #spotipukPlayerControls .spl-btn{background:none;border:none;color:rgba(255,255,255,.7);cursor:pointer;padding:11px;border-radius:50%;display:flex;align-items:center;justify-content:center;transition:color .15s,background .15s;-webkit-tap-highlight-color:transparent;outline:none} #spotipukPlayerControls .spl-btn:focus{outline:none} #spotipukPlayerControls .spl-btn:hover{color:#fff;background:rgba(255,255,255,.1)} #spotipukPlayerControls .spl-btn-sm{padding:9px} #spotipukPlayerControls .spl-active{color:#ff6a00} #spotipukPlayerControls .spl-btn.spl-active{background:rgba(255,106,0,.16)} #spotipukPlayerControls .spl-bottom{display:flex;align-items:center;gap:8px;width:100%;margin-bottom:6px} #spotipukPlayerControls .spl-time{font-size:10px;color:rgba(255,255,255,.45);min-width:30px;text-align:center;font-variant-numeric:tabular-nums} #spotipukPlayerControls .spl-bar-wrap{flex:1;position:relative;height:14px;display:flex;align-items:center} #spotipukPlayerControls .spl-bar{width:100%;height:4px;background:rgba(255,255,255,.12);border-radius:2px;cursor:pointer;position:relative} #spotipukPlayerControls .spl-fill{height:100%;background:#ff6a00;border-radius:2px;width:0%;position:relative} #spotipukPlayerControls .spl-handle{position:absolute;top:50%;width:12px;height:12px;background:#fff;border-radius:50%;transform:translate(-50%,-50%);left:0%;opacity:0;transition:opacity .15s;pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,.5)} #spotipukPlayerControls .spl-bar-wrap:hover .spl-handle{opacity:1} #spotipukPlayerControls .spl-transport{display:flex;align-items:center;justify-content:center;gap:16px;padding:2px 0} #spotipukPlayerControls .spl-play{background:rgba(255,255,255,.1)!important;color:#fff!important;padding:10px!important} #spotipukPlayerControls .spl-play:hover{background:rgba(255,255,255,.2)!important} @media(max-width:420px){#spotipukPlayerControls{bottom:8px;left:8px;right:8px;padding:8px 10px 10px;border-radius:14px} #spotipukPlayerControls .spl-cover img{width:42px;height:42px;border-radius:8px} #spotipukPlayerControls .spl-track{font-size:13px} #spotipukPlayerControls .spl-artist{font-size:11px} #spotipukPlayerControls .spl-actions-left{gap:0} #spotipukPlayerControls .spl-btn-sm{padding:5px} #spotipukPlayerControls .spl-transport{gap:12px} #spotipukPlayerControls .spl-play{padding:8px!important}} section[data-testid=artist-page]>div>div:first-child:not([data-encore-id]){height:25vh} div[data-testid=tracklist-row]{padding:0 10px 0 0;grid-gap:0} div[data-testid=tracklist-row] button:not([data-testid=add-to-playlist-button]){transform:scale(1.3)!important;opacity:0.6!important} div[data-testid=tracklist-row] button:{-webkit-margin-end:0!important} div[data-testid=tracklist-row] button:hover{color:#ff6a00!important} div[data-testid=tracklist-row]>div:first-child>div:first-child{height:24px;min-height:24px;min-width:24px;margin:0 8px!important} [aria-colcount="3"] div[data-testid=tracklist-row]{grid-template-columns:[index] var(--tracklist-index-column-width,40px) [first] minmax(120px,var(--col1,4fr)) [last] minmax(82px,var(--col2,1fr))!important} [aria-colcount="4"] div[data-testid=tracklist-row]{grid-template-columns:[index] var(--tracklist-index-column-width,40px) [first] minmax(120px,var(--col1,4fr)) [var1] minmax(120px,var(--col2,2fr)) [last] minmax(82px,var(--col3,1fr))!important} [aria-colcount="5"] div[data-testid=tracklist-row]{grid-template-columns:[index] var(--tracklist-index-column-width,40px) [first] minmax(120px,var(--col1,6fr)) [var1] minmax(120px,var(--col2,4fr)) [var2] minmax(120px,var(--col3,3fr)) [last] minmax(82px,var(--col4,1fr))!important} section[data-testid=track-page]>div.contentSpacing>div:nth-child(2) [aria-colcount="2"] div[data-testid=tracklist-row]{grid-template-columns:[first] minmax(120px,var(--col0,4fr)) [last] minmax(82px,var(--col1,1fr))!important} section[data-testid=track-page]>div.contentSpacing>div:nth-child(2) [aria-colcount="3"] div[data-testid=tracklist-row]{grid-template-columns:[first] minmax(120px,var(--col0,4fr)) [var1] minmax(120px,var(--col1,2fr)) [last] minmax(82px,var(--col2,1fr))!important} .npbtn{cursor:pointer;color:#b3b3b3;background:transparent;border:none;width:32px;height:32px;padding:8px} .npbtn.active{color:#FFFFFF} *{--content-spacing:10px} section[data-testid=home-page] .contentSpacing{padding:0 10px!important;overflow:hidden} [data-shelf-collapsable="true"]{display:none!important} div[data-testid=grid-container]{margin-inline:0!important;column-gap:0!important;overflow:hidden!important} div[data-testid=action-bar-row],div[data-testid=topbar-content]{padding:5px 10px} div[data-testid=track-list]>div:first-child,div[data-testid=playlist-tracklist]>div:first-child{margin:0!important;padding:0!important} main>section:not([data-testid=artist-page])>div:first-child{height:auto!important;min-height:auto!important;padding:10px} section[data-testid=track-page]>div>div.contentSpacing>div:last-child{overflow:hidden} section[data-testid=artist-page]>div>div:first-child>div.contentSpacing{padding:10px} section[data-testid=artist-page] div[data-testid=grid-container] h2,section[data-testid=artist-page] section[data-testid=component-shelf]{padding:0 10px} main>section h1.encore-text-headline-large{font-size:22px!important} section[data-testid=artist-page] span.encore-text-headline-large{font-size:26px!important} section[data-testid=track-page] h1{font-size:20px!important} aside[data-testid=now-playing-bar]{min-width:100%!important;box-shadow:none!important;background:#000000!important} aside[data-testid=now-playing-bar]>div:first-child{margin-top:2px;flex-direction:column!important;height:auto!important} aside[data-testid=now-playing-bar]>div>div{width:100%!important} aside[data-testid=now-playing-bar]>div>div:last-child>div{min-height:32px;margin:5px 10px} aside[data-testid=now-playing-bar]>div>div:last-child button{transform:scale(1.15);margin:0 5px} div[data-testid=general-controls]{margin:15px 0 25px} div[data-testid=general-controls] button{transform:scale(1.4)!important;margin:0 8px!important} div[data-testid=player-controls]{margin:5px 0} div[data-testid=now-playing-widget]{justify-content:center;overflow:hidden} form[role=search]{z-index:10;margin-left:48px;max-width:88%} div[data-testid=now-playing-widget]>div:last-child>button{transform:scale(1.3)} div[data-testid=now-playing-widget]>div:first-child{display:none!important} div[data-testid=now-playing-widget]>div:nth-child(2){display:flex!important;overflow:hidden!important} div[data-testid=now-playing-widget]>div:nth-child(2) span{font-size:13px!important;height:20px!important;margin:0!important} div[data-testid=now-playing-widget]>div:nth-child(2)>div{min-width:auto;max-width:66%} [data-tippy-root]{overflow:hidden!important} [data-tippy-root],[data-tippy-root] *{transition:none!important;transform:none!important} div[data-testid=hover-or-focus-tooltip],#Desktop_LeftSidebar_Id header>div>div:last-child{display:none!important} #Desktop_LeftSidebar_Id>nav>div{min-height:48px;border-radius:25px} .YourLibraryX{overflow:hidden;background:var(--background-elevated-base)!important} .YourLibraryX header{padding:14px} #spotipukPlayerControls .spl-disabled{opacity:.3!important;pointer-events:none}';
             try{var target=document.head||document.documentElement;if(target)target.appendChild(st);else{document.addEventListener('DOMContentLoaded',function(){var t=document.head||document.documentElement;if(t)t.appendChild(st);});}}catch(e){}
+            var smartShuffleStyle=document.createElement('style');
+            smartShuffleStyle.textContent='#spotipukPlayerControls{padding:14px 18px 16px!important;border-radius:18px!important}#spotipukPlayerControls .spl-cover img{width:56px!important;height:56px!important}#spotipukPlayerControls .spl-track{font-size:15px!important}#spotipukPlayerControls .spl-artist{font-size:12.5px!important}#spotipukPlayerControls .spl-btn{min-width:42px!important;min-height:42px!important;padding:12px!important}#spotipukPlayerControls .spl-btn-sm{min-width:38px!important;min-height:38px!important;padding:9px!important}#spotipukPlayerControls .spl-play{min-width:50px!important;min-height:50px!important}#spotipukPlayerControls .spl-transport{gap:18px!important}#spotipukPlayerControls .spl-bottom{margin-bottom:8px!important}#spotipukPlayerControls #spl-shuffle{position:relative}#spotipukPlayerControls #spl-shuffle.spl-smart:after{content:"*";position:absolute;right:3px;bottom:2px;font-size:12px;line-height:1;font-weight:800;color:#ffb36b;text-shadow:0 1px 3px rgba(0,0,0,.8)}@media(max-width:420px){#spotipukPlayerControls{padding:10px 12px 12px!important}#spotipukPlayerControls .spl-btn{min-width:38px!important;min-height:38px!important;padding:9px!important}#spotipukPlayerControls .spl-btn-sm{min-width:34px!important;min-height:34px!important;padding:7px!important}#spotipukPlayerControls .spl-transport{gap:13px!important}}';
+            try{var sst=document.head||document.documentElement;if(sst)sst.appendChild(smartShuffleStyle);}catch(e){}
         """
 
         private const val CUSTOM_PLAYER = """
@@ -759,6 +849,12 @@ class SpotifyWebViewClient(
                     +'</div>';
 
                 document.body.appendChild(pl);
+                window.VOLUME_ICON_ON = document.getElementById('spl-vol').innerHTML;
+                window.VOLUME_ICON_MUTED = '<svg viewBox="0 0 16 16" width="14" height="14"><path fill="currentColor" d="M9.741.85a.75.75 0 0 1 .375.65v13a.75.75 0 0 1-1.125.65l-6.925-4a3.64 3.64 0 0 1 0-6.299l6.925-4a.75.75 0 0 1 .75 0zm-1.125 1.95l-5.8 3.35a2.14 2.14 0 0 0 0 3.7l5.8 3.35zM13.78 3.22a.75.75 0 0 1 0 1.06L12.06 6l1.72 1.72a.75.75 0 1 1-1.06 1.06L11 7.06 9.28 8.78a.75.75 0 1 1-1.06-1.06L9.94 6 8.22 4.28a.75.75 0 0 1 1.06-1.06L11 4.94l1.72-1.72a.75.75 0 0 1 1.06 0z"/></svg>';
+                window.setVolumeIcon = function(muted){
+                    var vo=document.getElementById('spl-vol');
+                    if(vo) vo.innerHTML = muted ? window.VOLUME_ICON_MUTED : window.VOLUME_ICON_ON;
+                };
 
                 document.getElementById('spl-prev').onclick=function(){actSkipBack()};
                 document.getElementById('spl-next').onclick=function(){actSkipForward()};
@@ -768,8 +864,8 @@ class SpotifyWebViewClient(
                     var sb=findShuffleBtn();
                     if(sb){
                         lastShuffleClick=Date.now();
-                        var curr=sb.getAttribute('aria-checked')==='true';
-                        this.classList.toggle('spl-active',!curr);
+                        var curr=window.isShuffleActive(sb);
+                        window.updateShuffleVisual(this,sb,!curr);
                         simulateFullClick(sb);
                     } else {
                         console.warn('[SpotiPuk] shuffle: control-button-shuffle не найден в DOM — селектор устарел');
@@ -800,7 +896,7 @@ class SpotifyWebViewClient(
             };
                 document.getElementById('spl-lyrics').onclick=function(){if(this.classList.contains('spl-disabled'))return;window.userOpenedNP = true;var lb=document.querySelector('button[data-testid=lyrics-button]');if(lb&&!lb.disabled)lb.click()};
                 document.getElementById('spl-queue').onclick=function(){var qb=document.querySelector('button[data-testid=control-button-queue]');if(qb)qb.click()};
-                document.getElementById('spl-vol').onclick=function(){var vb=document.querySelector('button[data-testid=volume-bar-toggle-mute-button]');if(vb)vb.click()};
+                document.getElementById('spl-vol').onclick=function(){var vb=document.querySelector('button[data-testid=volume-bar-toggle-mute-button]');if(vb){var muted=this.classList.contains('spl-active');this.classList.toggle('spl-active',!muted);setVolumeIcon(!muted);simulateFullClick(vb)}};
                 document.getElementById('spl-nptoggle').onclick=function(){ window.userOpenedNP = !window.userOpenedNP; clickNP(); };
                 document.getElementById('spl-timer').onclick=function(){AndBridge.openTimerDialog()};
                 document.getElementById('spl-liked').onclick=function(){actAddToFav()};
@@ -849,6 +945,7 @@ class SpotifyWebViewClient(
                         var vLabel=(vb&&vb.getAttribute('aria-label')||'').toLowerCase();
                         var isMuted=/unmute|включить звук|activer le son|звук вкл/i.test(vLabel);
                         vo.classList.toggle('spl-active',isMuted===true);
+                        setVolumeIcon(isMuted===true);
                     }
                     var ly=document.getElementById('spl-lyrics');
                     var tm=document.getElementById('spl-timer');
@@ -879,7 +976,7 @@ class SpotifyWebViewClient(
                     }
                     if(sh && (Date.now() - lastShuffleClick > 2000)){
                         var sb=findShuffleBtn();
-                        sh.classList.toggle('spl-active',sb&&sb.getAttribute('aria-checked')==='true');
+                        window.updateShuffleVisual(sh,sb);
                     }
                     if(rp && (Date.now() - lastRepeatClick > 2000)){
                         var rr=findRepeatBtn();
@@ -888,8 +985,8 @@ class SpotifyWebViewClient(
                         setRepeatIcon(realMode);
                     }
                     if(lk){
-                        var fb=document.querySelector('div[data-testid=now-playing-widget]>div:last-child>button');
-                        var liked=fb&&fb.getAttribute('aria-checked')==='true';
+                        var fb=findLikedBtn();
+                        var liked=window.isLikedButtonActive(fb);
                         lk.classList.toggle('spl-active',liked===true);
                     }
                     var lb=document.querySelector('button[data-testid=lyrics-button]');
@@ -928,7 +1025,7 @@ class SpotifyWebViewClient(
             setInterval(function(){
                 var npb=document.querySelector('aside[data-testid="now-playing-bar"]');
                 if(npb&&npb.style.display!=='none') initSpotipukPlayer();
-            },3000);
+            },1000);
         """
         fun buildAmoledJs(enabled: Boolean): String {
             return if (enabled) {
