@@ -163,7 +163,35 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // Пользователь реально смахнул приложение из списка недавних —
+        // источника звука (WebView) больше нет, останавливаем уведомление/сессию,
+        // вместо того чтобы оставлять его висеть в состоянии "Playing" без звука.
+        stopPlaybackAndSelf()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
+
+    /**
+     * Вызывается, когда пользователь ДЕЙСТВИТЕЛЬНО закрыл приложение (Activity.isFinishing == true),
+     * а не просто свернул его или пересоздал WebView. Без этого сервис продолжал висеть в
+     * состоянии "Playing" (уведомление + MediaSession) даже когда реального источника звука
+     * (WebView) уже не существует — то есть фактически "проигрывал пустоту".
+     */
+    fun stopPlaybackAndSelf() {
+        try {
+            releaseWakeLock()
+            mediaSession.isActive = false
+            val stoppedState = PlaybackStateCompat.Builder()
+                .setState(PlaybackStateCompat.STATE_STOPPED, 0, 1f)
+                .build()
+            mediaSession.setPlaybackState(stoppedState)
+        } catch (_: Exception) {
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
 
     override fun onDestroy() {
         releaseWakeLock()
