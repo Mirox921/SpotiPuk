@@ -47,3 +47,4 @@ Desktop.ini
 # ---------- Прочее ----------
 *.class
 .kotlin/
+.vscode/
