@@ -28,7 +28,6 @@ import android.bluetooth.BluetoothDevice
 import android.media.AudioManager
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlin.math.min
 
 import android.support.v4.media.MediaBrowserCompat
 import androidx.media.MediaBrowserServiceCompat
@@ -60,6 +59,50 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
 
         var webView: WebView? = null
         var instance: MediaNotificationService? = null
+
+        // Пока WebView жив и его JS-таймеры крутятся (даже свёрнутый, даже на паузе),
+        // страница open.spotify.com продолжает слать фоновые heartbeat-запросы
+        // (connect-state), которые держат телефон "живым" кандидатом для Spotify Connect —
+        // из-за этого воспроизведение может перехватить другое устройство (ПК и т.п.).
+        // Решение: пока приложение свёрнуто и реально ничего не играет на этом телефоне —
+        // усыпляем JS-таймеры WebView. Как только что-то начинает играть здесь или
+        // приходит команда (уведомление/Bluetooth) — сразу будим обратно.
+        @Volatile var isPlayingNow: Boolean = false
+        @Volatile var isAppForeground: Boolean = true
+            private set
+        @Volatile var webViewDormant: Boolean = false
+            private set
+
+        fun onAppForegrounded() {
+            isAppForeground = true
+            wakeWebView()
+        }
+
+        fun onAppBackgrounded() {
+            isAppForeground = false
+            if (!isPlayingNow) sleepWebView()
+        }
+
+        fun wakeWebView() {
+            webViewDormant = false
+            android.util.Log.d("SpotiPukDiag", "native wakeWebView ${System.currentTimeMillis()}")
+            webView?.let {
+                it.onResume()
+                it.resumeTimers()
+                it.evaluateJavascript("if(window.__diag)__diag('native wakeWebView reached JS')", null)
+            }
+        }
+
+        fun sleepWebView() {
+            val wv = webView ?: return
+            webViewDormant = true
+            wv.pauseTimers()
+            wv.onPause()
+        }
+
+        fun ensureWebViewAwake() {
+            wakeWebView()
+        }
     }
 
     private lateinit var mediaSession: MediaSessionCompat
@@ -71,6 +114,8 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
     private var currentPosition: Long = 0L
     private var currentDuration: Long = 0L
     private var lastCoverUrl = ""
+    private var lastMetadataKey = ""
+    private var lastNotificationKey = ""
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val audioBecomingNoisyReceiver = object : BroadcastReceiver() {
@@ -147,11 +192,11 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
             if (action != null) {
                 when (action) {
                     ACTION_PLAY_PAUSE -> {
-                        webView?.evaluateJavascript("actPlayPause(${!isPlaying})", null)
+                        execJs("actPlayPause(${!isPlaying})")
                     }
-                    ACTION_NEXT -> webView?.evaluateJavascript("actSkipForward()", null)
-                    ACTION_PREV -> webView?.evaluateJavascript("actSkipBack()", null)
-                    ACTION_FAVORITE -> webView?.evaluateJavascript("actAddToFav()", null)
+                    ACTION_NEXT -> execJs("actSkipForward()")
+                    ACTION_PREV -> execJs("actSkipBack()")
+                    ACTION_FAVORITE -> execJs("actAddToFav()")
                     else -> {
                         MediaButtonReceiver.handleIntent(mediaSession, intent)
                     }
@@ -227,32 +272,32 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
             )
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
-                    webView?.evaluateJavascript("actPlayPause(true)", null)
+                    execJs("actPlayPause(true)")
                 }
 
                 override fun onPause() {
-                    webView?.evaluateJavascript("actPlayPause(false)", null)
+                    execJs("actPlayPause(false)")
                 }
 
                 override fun onSkipToNext() {
-                    webView?.evaluateJavascript("actSkipForward()", null)
+                    execJs("actSkipForward()")
                 }
 
                 override fun onSkipToPrevious() {
-                    webView?.evaluateJavascript("actSkipBack()", null)
+                    execJs("actSkipBack()")
                 }
 
                 override fun onStop() {
-                    webView?.evaluateJavascript("actPlayPause(false)", null)
+                    execJs("actPlayPause(false)")
                 }
 
                 override fun onSeekTo(pos: Long) {
-                    webView?.evaluateJavascript("actSeek($pos)", null)
+                    execJs("actSeek($pos)")
                 }
 
                 override fun onCustomAction(action: String?, extras: Bundle?) {
                     if (action == CUSTOM_ACTION_TOGGLE_FAV) {
-                        webView?.evaluateJavascript("actAddToFav()", null)
+                        execJs("actAddToFav()")
                     }
                 }
             })
@@ -279,24 +324,32 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
         }
     }
 
+    private fun execJs(js: String) {
+        ensureWebViewAwake()
+        webView?.evaluateJavascript(js, null)
+    }
+
     private fun pausePlayback() {
         isPlaying = false
+        isPlayingNow = false
         updatePlaybackState()
         showNotification()
         try {
             mediaSession.controller.transportControls.pause()
         } catch (_: Exception) {}
-        webView?.evaluateJavascript("actPlayPause(false)", null)
+        execJs("actPlayPause(false)")
+        if (!isAppForeground) sleepWebView()
     }
 
     private fun resumePlayback() {
         isPlaying = true
+        isPlayingNow = true
         updatePlaybackState()
         showNotification()
         try {
             mediaSession.controller.transportControls.play()
         } catch (_: Exception) {}
-        webView?.evaluateJavascript("actPlayPause(true)", null)
+        execJs("actPlayPause(true)")
     }
 
     fun updateFromMediaStatus(json: String) {
@@ -305,6 +358,10 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
             currentTitle = obj.optString("track", "")
             currentArtist = obj.optString("artist", "")
             isPlaying = obj.optBoolean("playing", false)
+            isPlayingNow = isPlaying
+            if (!isAppForeground) {
+                if (isPlaying) wakeWebView() else sleepWebView()
+            }
             isFavorite = obj.optBoolean("fav", false)
             currentDuration = obj.optLong("duration", 0L)
             currentPosition = obj.optLong("position", 0L)
@@ -314,6 +371,7 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
 
             if (coverUrl.isNotEmpty() && coverUrl != "null" && coverUrl != lastCoverUrl) {
                 lastCoverUrl = coverUrl
+                coverBitmap = null
                 loadCoverArt(coverUrl)
             } else if (coverUrl.isEmpty() || coverUrl == "null") {
                 lastCoverUrl = ""
@@ -321,8 +379,7 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
             }
 
             updatePlaybackState()
-            updateMetadata()
-            showNotification()
+            publishMetadataAndNotification()
         } catch (_: Exception) {}
     }
 
@@ -354,6 +411,8 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle.ifEmpty { "SpotiPuk" })
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist.ifEmpty { "Spotify Player" })
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "SpotiPuk")
+            .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, currentTitle.ifEmpty { "SpotiPuk" })
+            .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, currentArtist.ifEmpty { "Spotify Player" })
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDuration)
         coverBitmap?.let { bmp ->
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, bmp)
@@ -361,6 +420,30 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, bmp)
         }
         mediaSession.setMetadata(builder.build())
+    }
+
+    private fun publishMetadataAndNotification(force: Boolean = false) {
+        val metadataKey = listOf(
+            currentTitle,
+            currentArtist,
+            currentDuration.toString(),
+            lastCoverUrl,
+            coverBitmap?.hashCode()?.toString() ?: "no-cover"
+        ).joinToString("|")
+        if (force || metadataKey != lastMetadataKey) {
+            lastMetadataKey = metadataKey
+            updateMetadata()
+        }
+
+        val notificationKey = listOf(
+            metadataKey,
+            isPlaying.toString(),
+            isFavorite.toString()
+        ).joinToString("|")
+        if (force || notificationKey != lastNotificationKey) {
+            lastNotificationKey = notificationKey
+            showNotification()
+        }
     }
 
     private fun loadCoverArt(url: String) {
@@ -375,15 +458,23 @@ class MediaNotificationService : MediaBrowserServiceCompat() {
                 stream.close()
                 conn.disconnect()
                 if (raw != null) {
-                    val target = 512
-                    val scale = min(target.toFloat() / raw.width, target.toFloat() / raw.height)
-                    val w = (raw.width * scale).toInt()
-                    val h = (raw.height * scale).toInt()
-                    val scaled = Bitmap.createScaledBitmap(raw, w, h, true)
+                    if (url != lastCoverUrl) {
+                        raw.recycle()
+                        return@Thread
+                    }
+                    val target = 384
+                    val maxSide = kotlin.math.max(raw.width, raw.height)
+                    val scaled = if (maxSide > target) {
+                        val scale = target.toFloat() / maxSide.toFloat()
+                        val w = (raw.width * scale).toInt().coerceAtLeast(1)
+                        val h = (raw.height * scale).toInt().coerceAtLeast(1)
+                        Bitmap.createScaledBitmap(raw, w, h, true)
+                    } else {
+                        raw
+                    }
                     if (scaled != raw) raw.recycle()
                     coverBitmap = scaled
-                    updateMetadata()
-                    showNotification()
+                    publishMetadataAndNotification(force = true)
                 }
             } catch (_: Exception) {}
         }.start()

@@ -91,6 +91,11 @@ class SpotifyBridge(activityRef: WeakReference<Activity>) {
     }
 
     @JavascriptInterface
+    fun diagLog(msg: String) {
+        android.util.Log.d("SpotiPukDiag", msg)
+    }
+
+    @JavascriptInterface
     fun openTimerDialog() {
         val activity = activityRef.get() ?: return
         activity.runOnUiThread {

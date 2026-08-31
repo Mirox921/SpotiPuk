@@ -20,6 +20,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -110,6 +112,8 @@ class MainActivity : ComponentActivity() {
 
     private val loadingProgress = mutableIntStateOf(100)
     private val isWebViewLoading = mutableStateOf(true)
+    private val isPlayerReady = mutableStateOf(false)
+    private val isLoggedInState = mutableStateOf(false)
     private val updateAvailable = mutableStateOf(false)
 
     private val notifPermLauncher = registerForActivityResult(
@@ -157,6 +161,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val loggedIn = prefs.getBoolean("LoggedIn", false)
+        isLoggedInState.value = loggedIn
 
         serviceEnabledState.value = prefs.getBoolean("ServiceOn", true)
         materialYouState.value = prefs.getBoolean("MaterialYou", false)
@@ -179,6 +184,15 @@ class MainActivity : ComponentActivity() {
                         if (serviceEnabled) {
                             val bridge = remember {
                                 SpotifyBridge(WeakReference(this@MainActivity))
+                            }
+
+                            bridge.onPlayLoaded = {
+                                isPlayerReady.value = true
+                            }
+
+                            bridge.onLoginDetected = {
+                                isLoggedInState.value = true
+                                isPlayerReady.value = false
                             }
 
                             bridge.onTimerDialogRequest = {
@@ -209,7 +223,7 @@ class MainActivity : ComponentActivity() {
                                             javaScriptEnabled = true
                                             domStorageEnabled = true
                                             databaseEnabled = true
-                                            offscreenPreRaster = true
+                                            offscreenPreRaster = false
                                             useWideViewPort = true
                                             loadWithOverviewMode = true
                                             setSupportZoom(true)
@@ -252,9 +266,15 @@ class MainActivity : ComponentActivity() {
                                             },
                                             onLoadStarted = {
                                                 isWebViewLoading.value = true
+                                                isPlayerReady.value = false
                                             },
                                             onLoadFinished = {
                                                 isWebViewLoading.value = false
+                                                val loggedInNow = prefs.getBoolean("LoggedIn", false)
+                                                isLoggedInState.value = loggedInNow
+                                                if (!loggedInNow) {
+                                                    isPlayerReady.value = true
+                                                }
                                             }
                                         )
 
@@ -294,8 +314,11 @@ class MainActivity : ComponentActivity() {
                             // Экран загрузки поверх WebView — закрывает собой "рваное"
                             // появление интерфейса при холодном старте/выходе из логина.
                             run {
+                                val shouldShowLoadingOverlay =
+                                    isWebViewLoading.value || (isLoggedInState.value && !isPlayerReady.value)
+                                val overlayInteraction = remember { MutableInteractionSource() }
                                 val overlayAlpha by animateFloatAsState(
-                                    targetValue = if (isWebViewLoading.value) 1f else 0f,
+                                    targetValue = if (shouldShowLoadingOverlay) 1f else 0f,
                                     animationSpec = tween(durationMillis = 350),
                                     label = "loadingOverlayAlpha"
                                 )
@@ -304,7 +327,12 @@ class MainActivity : ComponentActivity() {
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .alpha(overlayAlpha)
-                                            .background(Color(0xFF121212)),
+                                            .background(Color(0xFF121212))
+                                            .clickable(
+                                                interactionSource = overlayInteraction,
+                                                indication = null,
+                                                onClick = {}
+                                            ),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Column(
@@ -607,11 +635,13 @@ class MainActivity : ComponentActivity() {
     private fun startMediaService() {
         if (MediaNotificationService.instance != null) {
             MediaNotificationService.webView = webView
+            MediaNotificationService.wakeWebView()
             return
         }
         if (serviceStarted) return
         serviceStarted = true
         MediaNotificationService.webView = webView
+        MediaNotificationService.wakeWebView()
         val intent = Intent(this, MediaNotificationService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
@@ -638,6 +668,16 @@ class MainActivity : ComponentActivity() {
                 btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        MediaNotificationService.onAppForegrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        MediaNotificationService.onAppBackgrounded()
     }
 
     override fun onResume() {
@@ -704,6 +744,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         cancelSleepTimer()
+        if (isFinishing) {
+            MediaNotificationService.instance?.stopPlaybackAndSelf()
+        }
         webView?.let {
             it.stopLoading()
             it.removeJavascriptInterface("AndBridge")

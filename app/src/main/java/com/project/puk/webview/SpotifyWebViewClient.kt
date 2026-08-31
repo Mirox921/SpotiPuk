@@ -99,6 +99,8 @@ class SpotifyWebViewClient(
         val customCss = prefs.getString("CustomCss", "") ?: ""
 
         val js = buildString {
+            append("window.__diag=function(m){try{console.warn('[SpotiPuk][diag] '+m, Date.now());if(window.AndBridge)AndBridge.diagLog(m+' '+Date.now());}catch(e){}};\n")
+            append("window.__diag('script injected');\n")
             append("window.autoPlayMode='$autoPlayMode';\n")
             append("window.closeNpPref=$closeNowPlay;\n")
             append(BASE_PLAYER_VARS)
@@ -309,13 +311,15 @@ class SpotifyWebViewClient(
             var featVer='web-player_'+new Date().toISOString().split('T')[0]+'_'+Date.now()+'_'+Math.floor(Math.random()*0xFFFFFFF).toString(16).padStart(7,'0');
             var lastState=null,lastPos=null,playing=false;
             var pfint=null,afint=null,cssint=null,aaint=null;
-            var lastShuffleClick=0,lastRepeatClick=0,optRepeatMode='false';
+            var lastShuffleClick=0,lastRepeatClick=0,lastFavClick=0,optRepeatMode='false';
+            window.pendingFavUntil = 0;
+            window.optimisticFavValue = null;
             window.userOpenedNP = false;
         """
 
         private const val MEDIA_UPDATER = """
             window.updMedia = function(){
-                var currState=track+'|'+artist+'|'+playing+'|'+repmode+'|'+isfav;
+                var currState=track+'|'+artist+'|'+playing+'|'+repmode+'|'+isfav+'|'+duration+'|'+cover;
                 if(currState!==lastState) {
                     lastState=currState;
                     var values={artist:artist,track:track,playing:playing,repeat:repmode,fav:isfav,duration:duration,position:position,cover:cover};
@@ -432,6 +436,29 @@ class SpotifyWebViewClient(
                     || document.querySelector('button[aria-label*="Repeat" i]:not(#spotipukPlayerControls *)')
                     || document.querySelector('button[aria-label*="Повтор" i]:not(#spotipukPlayerControls *)');
             };
+            window.getNowPlayingWidget = function(){
+                return document.querySelector('aside[data-testid="now-playing-bar"] [data-testid="now-playing-widget"]')
+                    || document.querySelector('[data-testid="now-playing-widget"]');
+            };
+            window.findNowPlayingTrackLink = function(){
+                var npb=window.getNowPlayingWidget();
+                return (npb && npb.querySelector('a[data-testid=context-item-link]'))
+                    || document.querySelector('aside[data-testid="now-playing-bar"] a[data-testid=context-item-link]')
+                    || document.querySelector('a[data-testid=context-item-link]');
+            };
+            window.findNowPlayingArtistLink = function(){
+                var npb=window.getNowPlayingWidget();
+                return (npb && (npb.querySelector('a[data-testid=context-item-info-artist]') || npb.querySelector('a[data-testid=context-item-info-show]')))
+                    || document.querySelector('aside[data-testid="now-playing-bar"] a[data-testid=context-item-info-artist]')
+                    || document.querySelector('aside[data-testid="now-playing-bar"] a[data-testid=context-item-info-show]')
+                    || document.querySelector('a[data-testid=context-item-info-artist]')
+                    || document.querySelector('a[data-testid=context-item-info-show]');
+            };
+            window.findNowPlayingCover = function(){
+                var npb=window.getNowPlayingWidget();
+                return (npb && npb.querySelector('img[data-testid="cover-art-image"], img[src*="i.scdn.co"]'))
+                    || document.querySelector('aside[data-testid="now-playing-bar"] img[data-testid="cover-art-image"], aside[data-testid="now-playing-bar"] img[src*="i.scdn.co"]');
+            };
             window.simulateFullClick = function(el){
                 if(!el) return;
                 var ownOverlay = document.getElementById('spotipukPlayerControls');
@@ -520,7 +547,10 @@ class SpotifyWebViewClient(
                 }
             };
             window.findLikedBtn = function(){
-                return document.querySelector('div[data-testid=now-playing-widget]>div:last-child>button')
+                var npb=window.getNowPlayingWidget && window.getNowPlayingWidget();
+                return (npb && (npb.querySelector('button[aria-checked]') || npb.querySelector('button[aria-label*="save" i], button[aria-label*="remove" i], button[aria-label*="library" i]')))
+                    || document.querySelector('aside[data-testid="now-playing-bar"] div[data-testid=now-playing-widget]>div:last-child>button')
+                    || document.querySelector('div[data-testid=now-playing-widget]>div:last-child>button')
                     || document.querySelector('button[aria-label*="любим" i]:not(#spotipukPlayerControls *)')
                     || document.querySelector('button[aria-label*="liked" i]:not(#spotipukPlayerControls *)')
                     || document.querySelector('button[aria-label*="library" i]:not(#spotipukPlayerControls *)');
@@ -543,7 +573,7 @@ class SpotifyWebViewClient(
                 updMedia();
             };
             window.getCurrentTrackId = function(){
-                var a=document.querySelector('a[data-testid=context-item-link][href*="/track/"]') || document.querySelector('a[href*="/track/"]');
+                var a=(window.findNowPlayingTrackLink && window.findNowPlayingTrackLink()) || document.querySelector('a[data-testid=context-item-link][href*="/track/"]') || document.querySelector('a[href*="/track/"]');
                 var href=a&&(a.href||a.getAttribute('href'))||'';
                 var m=href.match(/\/track\/([A-Za-z0-9]+)/);
                 if(m&&m[1]) return m[1];
@@ -556,14 +586,24 @@ class SpotifyWebViewClient(
                 var next = !curr;
                 var trackId = window.getCurrentTrackId();
                 window.favBusy = true;
+                lastFavClick=Date.now();
+                window.pendingFavUntil=Date.now()+1600;
+                window.optimisticFavValue=next;
                 window.setLikedVisual(next);
 
-                function finish(){
+                function finish(confirmed){
                     window.favBusy=false;
+                    if(confirmed===true){
+                        window.pendingFavUntil=Date.now()+5000;
+                        window.setLikedVisual(next);
+                        return;
+                    }
+                    window.pendingFavUntil=Date.now()+900;
                     setTimeout(function(){
                         var real=findLikedBtn();
+                        window.optimisticFavValue=null;
                         if(real) window.setLikedVisual(window.isLikedButtonActive(real));
-                    },350);
+                    },900);
                 }
                 function fallbackDom(){
                     if(!fb){ finish(); return; }
@@ -592,7 +632,7 @@ class SpotifyWebViewClient(
                         method: next ? 'PUT' : 'DELETE',
                         headers:{'Authorization':window.spotAuthToken,'Content-Type':'application/json'}
                     }).then(function(resp){
-                        if(resp && resp.ok) finish(); else fallbackDom();
+                        if(resp && resp.ok) finish(true); else fallbackDom();
                     }).catch(function(){ fallbackDom(); });
                 } else {
                     fallbackDom();
@@ -702,22 +742,25 @@ class SpotifyWebViewClient(
         private const val ANDROID_AUTO_TRACKER = """
             window.addAndAuto = function(){
                 if(aaint) clearInterval(aaint);
+                var __diagAaFirst=true;
                 aaint = setInterval(function(){
-                    var ta = document.querySelector('a[data-testid=context-item-link]');
+                    if(__diagAaFirst){__diagAaFirst=false;__diag('aaint first tick');}
+                    var ta = window.findNowPlayingTrackLink ? window.findNowPlayingTrackLink() : document.querySelector('a[data-testid=context-item-link]');
                     if(ta) track=ta.text; else track=null;
-                    var aa = document.querySelector('a[data-testid=context-item-info-artist]');
+                    var aa = window.findNowPlayingArtistLink ? window.findNowPlayingArtistLink() : document.querySelector('a[data-testid=context-item-info-artist]');
                     if(!aa) aa = document.querySelector('a[data-testid=context-item-info-show]');
                     if(aa) artist=aa.text; else artist='';
                     var rr = findRepeatBtn();
                     if(rr) repmode=rr.getAttribute('aria-checked'); else repmode='false';
-                    var fb = document.querySelector('div[data-testid=now-playing-widget]>div:last-child>button');
-                    if(fb && fb.getAttribute('aria-checked')==='true') isfav=true; else isfav=false;
+                    var fb = findLikedBtn();
+                    if(window.pendingFavUntil>Date.now() && window.optimisticFavValue!==null) isfav=window.optimisticFavValue===true;
+                    else if(fb) isfav=window.isLikedButtonActive(fb); else isfav=false;
                     var pb = document.querySelector('aside[data-testid="now-playing-bar"] button[data-testid=control-button-playpause]') || document.querySelector('button[data-testid=control-button-playpause]');
                     if(pb) playing=window.isSpotPlaying(pb);
                     var rg = document.querySelector('div[data-testid=playback-progressbar] input[type=range]');
                     if(rg) { duration=parseInt(rg.getAttribute('max')); position=parseInt(rg.getAttribute('value')); }
                     else { duration=null; position=null; }
-                    var im = document.querySelector('img[data-testid=cover-art-image]');
+                    var im = window.findNowPlayingCover ? window.findNowPlayingCover() : document.querySelector('img[data-testid=cover-art-image]');
                     if(im) {
                         var s=im.src;
                         if(s.indexOf('i.scdn.co')!==-1) {
@@ -804,6 +847,9 @@ class SpotifyWebViewClient(
             var smartShuffleStyle=document.createElement('style');
             smartShuffleStyle.textContent='#spotipukPlayerControls{padding:14px 18px 16px!important;border-radius:18px!important}#spotipukPlayerControls .spl-cover img{width:56px!important;height:56px!important}#spotipukPlayerControls .spl-track{font-size:15px!important}#spotipukPlayerControls .spl-artist{font-size:12.5px!important}#spotipukPlayerControls .spl-btn{min-width:42px!important;min-height:42px!important;padding:12px!important}#spotipukPlayerControls .spl-btn-sm{min-width:38px!important;min-height:38px!important;padding:9px!important}#spotipukPlayerControls .spl-play{min-width:50px!important;min-height:50px!important}#spotipukPlayerControls .spl-transport{gap:18px!important}#spotipukPlayerControls .spl-bottom{margin-bottom:8px!important}#spotipukPlayerControls #spl-shuffle{position:relative;overflow:visible}#spotipukPlayerControls #spl-shuffle.spl-smart:after{content:"";position:absolute;top:2px;right:1px;width:9px;height:9px;background-image:url(\'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="%23ffb84d" d="M12 0l2.2 7.2L21 9.5l-6.8 2.3L12 19l-2.2-7.2L3 9.5l6.8-2.3z"/><circle cx="20" cy="4" r="2" fill="%23ffb84d"/></svg>\');background-repeat:no-repeat;background-size:contain;filter:drop-shadow(0 1px 2px rgba(0,0,0,.7));pointer-events:none}@media(max-width:420px){#spotipukPlayerControls{padding:10px 12px 12px!important}#spotipukPlayerControls .spl-btn{min-width:38px!important;min-height:38px!important;padding:9px!important}#spotipukPlayerControls .spl-btn-sm{min-width:34px!important;min-height:34px!important;padding:7px!important}#spotipukPlayerControls .spl-transport{gap:13px!important}}';
             try{var sst=document.head||document.documentElement;if(sst)sst.appendChild(smartShuffleStyle);}catch(e){}
+            var performanceStyle=document.createElement('style');
+            performanceStyle.textContent='#spotipukPlayerControls{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:0 4px 18px rgba(0,0,0,.42)!important}#spotipukPlayerControls .spl-menu{position:absolute;left:14px;bottom:78px;display:flex;gap:6px;padding:6px;background:rgba(24,24,24,.98);border:1px solid rgba(255,255,255,.12);border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,.42);z-index:10000}#spotipukPlayerControls .spl-menu button{border:0;border-radius:8px;background:rgba(255,255,255,.08);color:#fff;padding:8px 10px;font:600 12px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}#spotipukPlayerControls .spl-menu button:active{background:rgba(255,106,0,.28)}';
+            try{var pst=document.head||document.documentElement;if(pst)pst.appendChild(performanceStyle);}catch(e){}
         """
 
         private const val CUSTOM_PLAYER = """
@@ -857,6 +903,63 @@ class SpotifyWebViewClient(
                     var vo=document.getElementById('spl-vol');
                     if(vo) vo.innerHTML = muted ? window.VOLUME_ICON_MUTED : window.VOLUME_ICON_ON;
                 };
+                window.getShuffleMode = function(sb){
+                    if(!window.isShuffleActive(sb)) return 'off';
+                    return window.isShuffleSmart(sb) ? 'smart' : 'shuffle';
+                };
+                window.setShuffleMode = function(target){
+                    var sh=document.getElementById('spl-shuffle');
+                    var sb=findShuffleBtn();
+                    if(!sb) return;
+                    lastShuffleClick=Date.now();
+                    if(target==='off') window.updateShuffleVisual(sh,sb,false);
+                    else {
+                        window.updateShuffleVisual(sh,sb,true);
+                        sh.classList.toggle('spl-smart',target==='smart');
+                    }
+                    var tries=0;
+                    function step(){
+                        sb=findShuffleBtn();
+                        var mode=window.getShuffleMode(sb);
+                        window.updateShuffleVisual(sh,sb);
+                        if(mode===target || tries>=4){
+                            lastShuffleClick=0;
+                            window.updateShuffleVisual(sh,sb);
+                            return;
+                        }
+                        tries++;
+                        simulateFullClick(sb);
+                        setTimeout(step,380);
+                    }
+                    step();
+                };
+                window.hideShuffleMenu = function(){
+                    var old=document.getElementById('spl-shuffle-menu');
+                    if(old) old.remove();
+                };
+                window.showShuffleMenu = function(){
+                    window.hideShuffleMenu();
+                    var pl=document.getElementById('spotipukPlayerControls');
+                    if(!pl) return;
+                    var menu=document.createElement('div');
+                    menu.id='spl-shuffle-menu';
+                    menu.className='spl-menu';
+                    [['off','Off'],['shuffle','Shuffle'],['smart','Smart']].forEach(function(item){
+                        var b=document.createElement('button');
+                        b.type='button';
+                        b.textContent=item[1];
+                        b.onclick=function(e){
+                            e.stopPropagation();
+                            window.hideShuffleMenu();
+                            window.setShuffleMode(item[0]);
+                        };
+                        menu.appendChild(b);
+                    });
+                    pl.appendChild(menu);
+                    setTimeout(function(){
+                        document.addEventListener('click',window.hideShuffleMenu,{once:true});
+                    },0);
+                };
 
                 document.getElementById('spl-prev').onclick=function(){actSkipBack()};
                 document.getElementById('spl-next').onclick=function(){actSkipForward()};
@@ -882,6 +985,12 @@ class SpotifyWebViewClient(
                     } else {
                         console.warn('[SpotiPuk] shuffle: control-button-shuffle не найден в DOM — селектор устарел');
                     }
+                };
+                document.getElementById('spl-shuffle').onclick=function(e){
+                    this.blur();
+                    e.stopPropagation();
+                    if(findShuffleBtn()) window.showShuffleMenu();
+                    else console.warn('[SpotiPuk] shuffle: control-button-shuffle not found');
                 };
             window.REPEAT_ICON_ALL = '<svg viewBox="0 0 16 16" width="14" height="14"><path fill="currentColor" d="M0 4.75A3.75 3.75 0 0 1 3.75 1h8.5A3.75 3.75 0 0 1 16 4.75v5a3.75 3.75 0 0 1-3.75 3.75H9.81l1.018 1.018a.75.75 0 1 1-1.06 1.06L6.939 12.75l2.829-2.828a.75.75 0 1 1 1.06 1.06L9.811 12h2.439a2.25 2.25 0 0 0 2.25-2.25v-5a2.25 2.25 0 0 0-2.25-2.25h-8.5A2.25 2.25 0 0 0 1.5 4.75v5A2.25 2.25 0 0 0 3.75 12H5v1.5H3.75A3.75 3.75 0 0 1 0 9.75z"/></svg>';
             window.REPEAT_ICON_ONE = '<svg viewBox="0 0 16 16" width="14" height="14"><path fill="currentColor" d="M0 4.75A3.75 3.75 0 0 1 3.75 1h8.5A3.75 3.75 0 0 1 16 4.75v5a3.75 3.75 0 0 1-3.75 3.75H9.81l1.018 1.018a.75.75 0 1 1-1.06 1.06L6.939 12.75l2.829-2.828a.75.75 0 1 1 1.06 1.06L9.811 12h2.439a2.25 2.25 0 0 0 2.25-2.25v-5a2.25 2.25 0 0 0-2.25-2.25h-8.5A2.25 2.25 0 0 0 1.5 4.75v5A2.25 2.25 0 0 0 3.75 12H5v1.5H3.75A3.75 3.75 0 0 1 0 9.75z"/><text x="8" y="9.3" font-size="6.5" text-anchor="middle" fill="currentColor" font-family="sans-serif" font-weight="700">1</text></svg>';
@@ -967,14 +1076,14 @@ class SpotifyWebViewClient(
                         window.userOpenedNP = false;
                     }
 
-                    var npb=document.querySelector('[data-testid="now-playing-widget"]');
-                    var imgEl=npb?npb.querySelector('img[data-testid="cover-art-image"]'):null;
+                    var npb=window.getNowPlayingWidget ? window.getNowPlayingWidget() : document.querySelector('[data-testid="now-playing-widget"]');
+                    var imgEl=window.findNowPlayingCover ? window.findNowPlayingCover() : (npb?npb.querySelector('img[data-testid="cover-art-image"]'):null);
                     if(ci&&imgEl&&imgEl.src&&ci.src!==imgEl.src) ci.src=imgEl.src;
 
-                    var trackEl=document.querySelector('a[data-testid=context-item-link]');
+                    var trackEl=window.findNowPlayingTrackLink ? window.findNowPlayingTrackLink() : document.querySelector('a[data-testid=context-item-link]');
                     if(tk&&trackEl&&trackEl.textContent&&tk.textContent!==trackEl.textContent) tk.textContent=trackEl.textContent;
 
-                    var artistEl=document.querySelector('a[data-testid=context-item-info-artist]');
+                    var artistEl=window.findNowPlayingArtistLink ? window.findNowPlayingArtistLink() : document.querySelector('a[data-testid=context-item-info-artist]');
                     if(!artistEl) artistEl=document.querySelector('a[data-testid=context-item-info-show]');
                     if(ar&&artistEl&&tk.textContent!=='No track') ar.textContent=artistEl.textContent||'';
 
@@ -998,7 +1107,10 @@ class SpotifyWebViewClient(
                     }
                     if(lk){
                         var fb=findLikedBtn();
-                        var liked=window.isLikedButtonActive(fb);
+                        var liked=(window.pendingFavUntil>Date.now() && window.optimisticFavValue!==null)
+                            ? window.optimisticFavValue
+                            : window.isLikedButtonActive(fb);
+                        if(window.pendingFavUntil<=Date.now()) window.optimisticFavValue=null;
                         lk.classList.toggle('spl-active',liked===true);
                         setLikedIcon(liked===true);
                     }
@@ -1031,10 +1143,21 @@ class SpotifyWebViewClient(
                     return Math.floor(t/60)+':'+(t%60<10?'0':'')+t%60;
                 }
 
-                setInterval(splUpdate,500);
+                var __diagSplFirst=true;
+                setInterval(function(){
+                    if(__diagSplFirst){__diagSplFirst=false;__diag('splUpdate first tick');}
+                    splUpdate();
+                },500);
             };
-            if(document.readyState==='complete') initSpotipukPlayer();
-            else window.addEventListener('load',initSpotipukPlayer);
+            if(document.readyState==='complete'){
+                __diag('initSpotipukPlayer immediate');
+                initSpotipukPlayer();
+            } else {
+                window.addEventListener('load',function(){
+                    __diag('initSpotipukPlayer on load');
+                    initSpotipukPlayer();
+                });
+            }
             setInterval(function(){
                 var npb=document.querySelector('aside[data-testid="now-playing-bar"]');
                 if(npb&&npb.style.display!=='none') initSpotipukPlayer();
